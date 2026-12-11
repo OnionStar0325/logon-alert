@@ -1,0 +1,121 @@
+name: Release
+
+# v* 태그를 푸시하면 모든 플랫폼을 빌드해 GitHub 릴리스를 만든다.
+# 수동 실행(workflow_dispatch)은 빌드와 아티팩트 업로드만 하고 릴리스는 만들지 않는다.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 데스크톱 (설정 UI 포함)
+          - { name: windows-x86_64, os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { name: macos-aarch64, os: macos-14, target: aarch64-apple-darwin }
+          - { name: macos-x86_64, os: macos-14, target: x86_64-apple-darwin }
+          # glibc 호환 범위를 넓히려고 가장 오래된 지원 Ubuntu 에서 빌드한다.
+          - { name: linux-x86_64, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+          - { name: linux-aarch64, os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+          # 헤드리스 서버용 (UI 제외, musl 정적 링크: 배포판/glibc 버전과 무관)
+          - { name: linux-x86_64-headless, os: ubuntu-22.04, target: x86_64-unknown-linux-musl, headless: true }
+          - { name: linux-aarch64-headless, os: ubuntu-22.04-arm, target: aarch64-unknown-linux-musl, headless: true }
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read version
+        id: version
+        shell: bash
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::태그 $GITHUB_REF_NAME 와 Cargo.toml 버전 $version 이 다릅니다"
+            exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          if [ "${{ matrix.headless }}" = "true" ]; then
+            sudo apt-get install -y musl-tools
+          else
+            sudo apt-get install -y libxkbcommon-dev libgl1-mesa-dev libx11-dev libwayland-dev
+          fi
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build
+        shell: bash
+        run: |
+          args=(--release --locked --target "${{ matrix.target }}")
+          if [ "${{ matrix.headless }}" = "true" ]; then
+            args+=(--no-default-features)
+            # ring(rustls) 의 C 코드를 musl 로 컴파일한다.
+            target="${{ matrix.target }}"
+            export "CC_${target//-/_}=musl-gcc"
+          fi
+          cargo build "${args[@]}"
+
+      - name: Package
+        shell: bash
+        run: |
+          name="logon-alert-${{ steps.version.outputs.version }}-${{ matrix.name }}"
+          mkdir -p "dist/$name"
+          ext=""
+          [ "$RUNNER_OS" = "Windows" ] && ext=".exe"
+          cp "target/${{ matrix.target }}/release/logon-alert$ext" README.md LICENSE "dist/$name/"
+          cd dist
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            7z a -tzip "$name.zip" "$name" > /dev/null
+          else
+            tar -czf "$name.tar.gz" "$name"
+          fi
+          rm -rf "$name"
+          ls -la
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: publish release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true
