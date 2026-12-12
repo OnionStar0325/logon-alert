@@ -67,6 +67,9 @@ fn install_binary(target: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        // macOS 의 fs::copy 는 clonefile 로 원본 소유자를 그대로 가져온다.
+        // root 데몬이 실행할 파일이므로 일반 사용자가 바꿔치기하지 못하게 root:0 으로 고정한다.
+        std::os::unix::fs::chown(&staging, Some(0), Some(0))?;
         std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755))?;
     }
     std::fs::rename(&staging, target)?;
