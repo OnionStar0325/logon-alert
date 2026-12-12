@@ -1,6 +1,6 @@
 [package]
 name = "logon-alert"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Detects login success/failure on macOS, Windows and Linux and sends Telegram alerts"
 license = "MIT"
