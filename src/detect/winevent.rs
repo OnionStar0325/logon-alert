@@ -27,18 +27,22 @@ pub fn parse(xml: &str) -> Option<LoginEvent> {
         format!("{domain}\\{user}")
     };
     let source = remote_source(xml, logon_type);
+    let process = data(xml, "ProcessName").unwrap_or_default();
+    let pid = data(xml, "ProcessId").and_then(|p| parse_hex(&p));
 
     match id {
         4624 if SUCCESS_LOGON_TYPES.contains(&logon_type) => Some(
             LoginEvent::new(Outcome::Success, &who, logon_type_label(logon_type))
-                .with_source(source.as_deref()),
+                .with_source(source.as_deref())
+                .with_process(&process, pid),
         ),
         4625 => {
             let status = data(xml, "SubStatus")
                 .filter(|s| !is_zero(s))
                 .or_else(|| data(xml, "Status"));
             let mut ev = LoginEvent::new(Outcome::Failure, &who, logon_type_label(logon_type))
-                .with_source(source.as_deref());
+                .with_source(source.as_deref())
+                .with_process(&process, pid);
             if let Some(code) = status {
                 ev = ev.with_detail(failure_reason(&code));
             }
@@ -86,15 +90,15 @@ fn logon_type_label(t: u32) -> String {
     }
 }
 
+/// "0x68c4" 같은 16진수 문자열.
+fn parse_hex(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let digits = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))?;
+    u64::from_str_radix(digits, 16).ok()
+}
+
 fn is_zero(code: &str) -> bool {
-    u64::from_str_radix(
-        code.trim()
-            .trim_start_matches("0x")
-            .trim_start_matches("0X"),
-        16,
-    )
-    .map(|v| v == 0)
-    .unwrap_or(false)
+    parse_hex(code) == Some(0)
 }
 
 fn failure_reason(code: &str) -> String {
@@ -234,10 +238,19 @@ mod tests {
                 ("LogonType", "2"),
                 ("IpAddress", "127.0.0.1"),
                 ("WorkstationName", "PC"),
+                ("ProcessId", "0x68c4"),
+                (
+                    "ProcessName",
+                    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                ),
             ],
         );
         let ev = parse(&xml).unwrap();
         assert_eq!(ev.outcome, Outcome::Failure);
+        assert_eq!(
+            ev.process.as_deref(),
+            Some(r"C:\Program Files\Google\Chrome\Application\chrome.exe (PID 26820)")
+        );
         assert_eq!(ev.detail.as_deref(), Some("잘못된 비밀번호 (0xc000006a)"));
         assert_eq!(ev.source, None);
     }
@@ -254,10 +267,13 @@ mod tests {
                 ("LogonType", "3"),
                 ("WorkstationName", "ATTACKER"),
                 ("IpAddress", "-"),
+                ("ProcessId", "0x0"),
+                ("ProcessName", "-"),
             ],
         );
         let ev = parse(&xml).unwrap();
         assert_eq!(ev.user, "a&b");
+        assert_eq!(ev.process, None);
         assert_eq!(ev.detail.as_deref(), Some("계정 잠김 (0xc0000234)"));
         assert_eq!(ev.source.as_deref(), Some("ATTACKER"));
     }

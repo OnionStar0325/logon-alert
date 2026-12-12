@@ -136,6 +136,12 @@ pub fn format_event(ev: &LoginEvent, host: &str) -> String {
     if let Some(src) = &ev.source {
         let _ = write!(s, "\n출처: {src}");
     }
+    if let Some(name) = &ev.source_host {
+        let _ = write!(s, "\n접속 호스트: {name}");
+    }
+    if let Some(process) = &ev.process {
+        let _ = write!(s, "\n프로세스: {process}");
+    }
     if let Some(detail) = &ev.detail {
         let _ = write!(s, "\n사유: {detail}");
     }
@@ -166,6 +172,32 @@ mod tests {
         assert!(text.contains("\n출처: 198.51.100.23\n"), "{text}");
 
         let local = LoginEvent::new(Outcome::Success, "bob", "콘솔 로그온");
-        assert!(!format_event(&local, "pc").contains("출처"));
+        let text = format_event(&local, "pc");
+        assert!(
+            !text.contains("출처") && !text.contains("프로세스"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn host_and_process_are_in_message() {
+        let mut ev = LoginEvent::new(Outcome::Failure, r"PC\bob", "콘솔 로그온")
+            .with_source(Some("203.0.113.9"))
+            .with_process(
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                Some(26820),
+            );
+        ev.source_host = Some("client.example.net".into());
+        let text = format_event(&ev, "pc");
+        assert!(
+            text.contains("\n접속 호스트: client.example.net\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                r"프로세스: C:\Program Files\Google\Chrome\Application\chrome.exe (PID 26820)"
+            ),
+            "{text}"
+        );
     }
 }

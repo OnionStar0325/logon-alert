@@ -28,7 +28,7 @@ static MAC_AUTH_FAIL: LazyLock<Regex> =
 /// 전통 syslog ("Dec 11 10:00:00 host sshd[1]: msg") 와 RFC3339 타임스탬프 형식.
 static SYSLOG_LINE: LazyLock<Regex> = LazyLock::new(|| {
     re(
-        r"^(?:[A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2}|\d{4}-\d{2}-\d{2}T\S+)\s+\S+\s+([^\s\[:]+)(?:\[\d+\])?:\s?(.*)$",
+        r"^(?:[A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2}|\d{4}-\d{2}-\d{2}T\S+)\s+\S+\s+([^\s\[:]+)(?:\[(\d+)\])?:\s?(.*)$",
     )
 });
 
@@ -68,13 +68,16 @@ fn service_label(service: &str) -> String {
 /// 전통 syslog 한 줄 (auth.log / secure) 을 해석한다.
 pub fn parse_syslog_line(line: &str) -> Option<LoginEvent> {
     let caps = SYSLOG_LINE.captures(line)?;
-    parse_message(&caps[1], &caps[2])
+    let pid = caps.get(2).and_then(|m| m.as_str().parse().ok());
+    parse_message(&caps[1], pid, &caps[3])
 }
 
-/// `ident` 는 프로그램 이름 (sshd, login, gdm-password 등), `msg` 는 로그 본문.
-pub fn parse_message(ident: &str, msg: &str) -> Option<LoginEvent> {
-    let msg = msg.trim();
+/// `ident` 는 프로그램 이름 (sshd, login, gdm-password 등), `pid` 는 그 프로세스 ID, `msg` 는 로그 본문.
+pub fn parse_message(ident: &str, pid: Option<u64>, msg: &str) -> Option<LoginEvent> {
+    parse_body(ident, msg.trim()).map(|ev| ev.with_process(ident, pid))
+}
 
+fn parse_body(ident: &str, msg: &str) -> Option<LoginEvent> {
     if is_ssh(ident) {
         if let Some(c) = SSH_OK.captures(msg) {
             return Some(
@@ -149,11 +152,11 @@ pub fn parse_message(ident: &str, msg: &str) -> Option<LoginEvent> {
 }
 
 /// macOS 통합 로그 메시지. 사용자를 알 수 없으면 user 는 빈 문자열이다 (호출 측이 콘솔 사용자로 채움).
-pub fn parse_macos(process: &str, msg: &str) -> Option<LoginEvent> {
-    if let Some(ev) = parse_message(process, msg) {
+pub fn parse_macos(process: &str, pid: Option<u64>, msg: &str) -> Option<LoginEvent> {
+    if let Some(ev) = parse_message(process, pid, msg) {
         return Some(ev);
     }
-    match process {
+    let ev = match process {
         "loginwindow" if msg.contains("screenIsUnlocked") => {
             Some(LoginEvent::new(Outcome::Success, "", "화면 잠금 해제"))
         }
@@ -169,7 +172,8 @@ pub fn parse_macos(process: &str, msg: &str) -> Option<LoginEvent> {
             )
         }
         _ => None,
-    }
+    };
+    ev.map(|ev| ev.with_process(process, pid))
 }
 
 #[cfg(test)]
@@ -186,6 +190,7 @@ mod tests {
         assert_eq!(ev.user, "alice");
         assert_eq!(ev.method, "SSH (publickey)");
         assert_eq!(ev.source.as_deref(), Some("10.0.0.5"));
+        assert_eq!(ev.process.as_deref(), Some("sshd (PID 1234)"));
     }
 
     #[test]
@@ -204,17 +209,19 @@ mod tests {
     fn ssh_invalid_user_publickey_only() {
         let ev = parse_message(
             "sshd",
+            None,
             "Invalid user nosuchuser-test from 198.51.100.23 port 52825",
         )
         .unwrap();
         assert_eq!(ev.outcome, Outcome::Failure);
         assert_eq!(ev.user, "nosuchuser-test");
         assert_eq!(ev.source.as_deref(), Some("198.51.100.23"));
-        let ev = parse_message("sshd", "Invalid user  from 1.2.3.4 port 1").unwrap();
+        let ev = parse_message("sshd", None, "Invalid user  from 1.2.3.4 port 1").unwrap();
         assert_eq!(ev.user, "(빈 이름)");
         // 뒤따르는 "Connection closed" 줄은 이벤트가 아니다.
         assert!(parse_message(
             "sshd",
+            None,
             "Connection closed by invalid user x 1.2.3.4 port 1 [preauth]"
         )
         .is_none());
@@ -223,13 +230,13 @@ mod tests {
     #[test]
     fn pam_failure_for_sshd_is_deduplicated() {
         let msg = "pam_unix(sshd:auth): authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=1.2.3.4  user=root";
-        assert!(parse_message("sshd", msg).is_none());
+        assert!(parse_message("sshd", None, msg).is_none());
     }
 
     #[test]
     fn pam_failure_gdm_with_empty_rhost() {
         let msg = "pam_unix(gdm-password:auth): authentication failure; logname= uid=0 euid=0 tty=/dev/tty1 ruser= rhost=  user=bob";
-        let ev = parse_message("gdm-password]", msg).unwrap();
+        let ev = parse_message("gdm-password]", None, msg).unwrap();
         assert_eq!(ev.outcome, Outcome::Failure);
         assert_eq!(ev.user, "bob");
         assert_eq!(ev.source, None);
@@ -260,25 +267,36 @@ mod tests {
 
     #[test]
     fn non_ssh_ident_does_not_match_ssh_patterns() {
-        assert!(
-            parse_message("bash", "Accepted password for x from 1.1.1.1 port 1 ssh2").is_none()
-        );
+        assert!(parse_message(
+            "bash",
+            None,
+            "Accepted password for x from 1.1.1.1 port 1 ssh2"
+        )
+        .is_none());
     }
 
     #[test]
     fn macos_patterns() {
         let ev = parse_macos(
             "sshd",
+            Some(77),
             "error: PAM: authentication error for illegal user test from 192.168.0.7",
         )
         .unwrap();
         assert_eq!((ev.outcome, ev.user.as_str()), (Outcome::Failure, "test"));
 
-        let ev = parse_macos("authd", "Failed to authenticate user <dave> (error: 9).").unwrap();
+        let ev = parse_macos(
+            "authd",
+            Some(77),
+            "Failed to authenticate user <dave> (error: 9).",
+        )
+        .unwrap();
         assert_eq!(ev.user, "dave");
+        assert_eq!(ev.process.as_deref(), Some("authd (PID 77)"));
 
         let ev = parse_macos(
             "loginwindow",
+            Some(77),
             "sending distributed notification: com.apple.screenIsUnlocked",
         )
         .unwrap();

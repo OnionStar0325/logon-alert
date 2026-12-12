@@ -53,7 +53,8 @@ pub fn run(tx: Tx, stop: Arc<AtomicBool>) -> Result<()> {
             .as_str()
             .and_then(|p| p.rsplit('/').next())
             .unwrap_or("");
-        if let Some(mut ev) = unixlog::parse_macos(process, msg) {
+        let pid = v["processID"].as_u64();
+        if let Some(mut ev) = unixlog::parse_macos(process, pid, msg) {
             if ev.user.is_empty() {
                 ev.user = console_user();
             }

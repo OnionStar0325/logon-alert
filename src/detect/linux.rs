@@ -78,7 +78,11 @@ fn run_journal(tx: &Tx, stop: &AtomicBool) -> Result<()> {
             continue;
         };
         let ident = v["SYSLOG_IDENTIFIER"].as_str().unwrap_or("");
-        if let Some(ev) = unixlog::parse_message(ident, msg) {
+        let pid = v["_PID"]
+            .as_str()
+            .or_else(|| v["SYSLOG_PID"].as_str())
+            .and_then(|p| p.parse().ok());
+        if let Some(ev) = unixlog::parse_message(ident, pid, msg) {
             emit(tx, ev)?;
         }
     }

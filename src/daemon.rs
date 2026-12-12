@@ -7,6 +7,7 @@ use crate::event::{LoginEvent, Outcome};
 use crate::telegram;
 use anyhow::Result;
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -16,6 +17,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 /// 같은 성공 이벤트가 연달아 기록되는 경우(예: Windows 관리자 계정의 분할 토큰)를 묶는 시간.
 const SUCCESS_DEDUP: Duration = Duration::from_secs(10);
+/// 역방향 DNS 조회 최대 대기 시간.
+const DNS_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub fn run(stop: Arc<AtomicBool>) -> Result<()> {
     let path = config::config_path();
@@ -71,11 +74,12 @@ pub fn run(stop: Arc<AtomicBool>) -> Result<()> {
 
 fn handle(cfg: &Config, gate: &mut Gate, ev: LoginEvent) {
     log_info!(
-        "감지: {:?} user={} method={} source={}",
+        "감지: {:?} user={} method={} source={} process={}",
         ev.outcome,
         ev.user,
         ev.method,
-        ev.source.as_deref().unwrap_or("-")
+        ev.source.as_deref().unwrap_or("-"),
+        ev.process.as_deref().unwrap_or("-")
     );
     if !cfg.wants(&ev) {
         return;
@@ -87,6 +91,15 @@ fn handle(cfg: &Config, gate: &mut Gate, ev: LoginEvent) {
     let Some(suppressed) = gate.admit(&ev, cfg) else {
         return;
     };
+    let mut ev = ev;
+    ev.source_host = ev.source_ip().and_then(reverse_dns).filter(|name| {
+        // Windows 는 출처에 워크스테이션 이름이 이미 들어 있다: "IP (NAME)".
+        let short = name.split('.').next().unwrap_or(name);
+        !ev.source.as_deref().is_some_and(|s| {
+            s.to_lowercase()
+                .contains(&format!("({})", short.to_lowercase()))
+        })
+    });
     let mut text = telegram::format_event(&ev, &cfg.host());
     if ev.outcome == Outcome::Failure && suppressed > 0 {
         text.push_str(&format!(
@@ -94,6 +107,22 @@ fn handle(cfg: &Config, gate: &mut Gate, ev: LoginEvent) {
         ));
     }
     send(cfg, &text);
+}
+
+/// 원격 IP 의 역방향 DNS 이름. 응답이 늦으면 알림을 막지 않도록 포기한다.
+fn reverse_dns(ip: IpAddr) -> Option<String> {
+    if ip.is_loopback() || ip.is_unspecified() {
+        return None;
+    }
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(dns_lookup::lookup_addr(&ip).ok());
+    });
+    rx.recv_timeout(DNS_TIMEOUT)
+        .ok()
+        .flatten()
+        .map(|name| name.trim_end_matches('.').to_string())
+        .filter(|name| !name.is_empty() && name.parse::<IpAddr>().is_err())
 }
 
 fn send(cfg: &Config, text: &str) {
@@ -160,6 +189,22 @@ pub fn sleep_unless(stop: &AtomicBool, total: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reverse_dns_skips_loopback() {
+        assert_eq!(reverse_dns("127.0.0.1".parse().unwrap()), None);
+        assert_eq!(reverse_dns("::1".parse().unwrap()), None);
+    }
+
+    /// 실제 DNS 조회 (네트워크 필요): cargo test -- --ignored
+    #[test]
+    #[ignore]
+    fn reverse_dns_public() {
+        assert_eq!(
+            reverse_dns("8.8.8.8".parse().unwrap()).as_deref(),
+            Some("dns.google")
+        );
+    }
 
     #[test]
     fn failure_cooldown_counts_suppressed() {

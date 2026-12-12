@@ -15,6 +15,10 @@ pub struct LoginEvent {
     pub source: Option<String>,
     /// 실패 사유 등 부가 정보
     pub detail: Option<String>,
+    /// 로그온을 처리하거나 요청한 프로세스 (예: "sshd (PID 812)")
+    pub process: Option<String>,
+    /// 원격 출처 IP 의 역방향 DNS 이름 (데몬이 알림 직전에 채움)
+    pub source_host: Option<String>,
 }
 
 impl LoginEvent {
@@ -25,7 +29,32 @@ impl LoginEvent {
             method: method.into(),
             source: None,
             detail: None,
+            process: None,
+            source_host: None,
         }
+    }
+
+    /// 프로세스 이름(또는 경로)과 PID. 이름이 비었거나 "-" 이면 None.
+    pub fn with_process(mut self, name: &str, pid: Option<u64>) -> Self {
+        let name = name.trim();
+        self.process = if name.is_empty() || name == "-" {
+            None
+        } else if let Some(pid) = pid.filter(|p| *p != 0) {
+            Some(format!("{name} (PID {pid})"))
+        } else {
+            Some(name.to_string())
+        };
+        self
+    }
+
+    /// 출처 문자열 앞부분의 IP ("1.2.3.4" 또는 "1.2.3.4 (WS)").
+    pub fn source_ip(&self) -> Option<std::net::IpAddr> {
+        self.source
+            .as_deref()?
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()
     }
 
     pub fn with_source(mut self, source: Option<&str>) -> Self {
