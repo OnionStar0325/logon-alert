@@ -51,6 +51,14 @@ GitHub **Releases** 에서 OS 에 맞는 압축 파일을 받는다. 각 압축�
 sha256sum -c SHA256SUMS.txt --ignore-missing
 ```
 
+macOS 에서는 압축을 **다운로드·문서·데스크톱 폴더 밖** (예: `~/Applications`) 에 풀어 실행한다. macOS 는 관리자 권한으로도 이 폴더들 접근을 막는다. 설정 UI 는 서비스를 설치할 때 실행 파일을 임시 폴더로 복사해 이를 피하지만, 터미널에서 `sudo logon-alert service install` 을 실행하면 `Operation not permitted` 로 실패할 수 있다.
+
+```sh
+mkdir -p ~/Applications
+tar -xzf ~/Downloads/logon-alert-<버전>-macos-aarch64.tar.gz -C ~/Applications
+cd ~/Applications/logon-alert-<버전>-macos-aarch64
+```
+
 macOS 바이너리는 서명되지 않았다. Gatekeeper 가 막으면 격리 속성을 지운다:
 
 ```sh
@@ -202,6 +210,7 @@ logon-alert test               저장된 설정으로 테스트 메시지 전송
 | `텔레그램 설정이 없어 알림을 보내지 않았습니다` | 설정을 저장하지 않았다. UI 나 `config import` 로 저장 |
 | `텔레그램 API 오류 401` | 봇 토큰이 틀렸다 |
 | `텔레그램 API 오류 400: chat not found` | 채팅 ID 가 틀렸거나 봇에게 먼저 메시지를 보내지 않았다 |
+| macOS 서비스 설치 중 `Operation not permitted` | 실행 파일이 다운로드·문서·데스크톱 폴더에 있다. 다른 폴더 (예: `~/Applications`) 로 옮긴 뒤 다시 설치 |
 | Windows 에서 실패가 감지되지 않음 | `auditpol /get /subcategory:"{0CCE9215-69AE-11D9-BED3-505054503030}"` 이 "Success and Failure" 인지 확인 |
 | 인터넷에 열린 서버에서 실패 알림이 너무 많음 | 실패 알림 묶기 시간을 늘리거나 실패 알림을 끈다 |
 

@@ -78,9 +78,72 @@ fn encode_utf16_base64(s: &str) -> String {
     out
 }
 
+/// 관리자 프로세스가 실행할 임시 사본. 버려질 때 디렉터리째 지운다.
+///
+/// macOS 는 root 라도 다운로드·문서·데스크톱 폴더를 TCC 로 막는다. 그곳에서 실행한
+/// 파일로 `service install` 을 하면 관리자 프로세스가 자기 실행 파일을 읽지 못해
+/// `Operation not permitted` 로 실패하므로, 일반 사용자 권한으로 먼저 임시 폴더에 복사한다.
+#[cfg(target_os = "macos")]
+struct StagedExe {
+    dir: std::path::PathBuf,
+    exe: std::path::PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+impl StagedExe {
+    fn new() -> Result<Self> {
+        use anyhow::Context;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let current = std::env::current_exe()?;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "logon-alert-elevate-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .with_context(|| format!("임시 폴더 생성 실패: {}", dir.display()))?;
+        // 여기서부터 실패하면 Drop 이 폴더를 지운다.
+        let staged = Self {
+            exe: dir.join("logon-alert"),
+            dir,
+        };
+        std::fs::copy(&current, &staged.exe).with_context(|| {
+            format!(
+                "실행 파일을 임시 폴더로 복사하지 못했습니다: {}",
+                current.display()
+            )
+        })?;
+        std::fs::set_permissions(&staged.exe, std::fs::Permissions::from_mode(0o755))?;
+        Ok(staged)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for StagedExe {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn run_elevated(args: &[String]) -> Result<()> {
-    let exe = std::env::current_exe()?;
+    // 실행 파일을 읽는 명령은 `service install` 뿐이라 그때만 임시 사본으로 실행한다.
+    let staged = if args.first().map(String::as_str) == Some("service")
+        && args.get(1).map(String::as_str) == Some("install")
+    {
+        Some(StagedExe::new()?)
+    } else {
+        None
+    };
+    let exe = match &staged {
+        Some(s) => s.exe.clone(),
+        None => std::env::current_exe()?,
+    };
     let sh = |s: &str| format!("'{}'", s.replace('\'', r"'\''"));
     let cmd = std::iter::once(exe.to_string_lossy().into_owned())
         .chain(args.iter().cloned())
@@ -117,6 +180,22 @@ fn run_elevated(args: &[String]) -> Result<()> {
     };
     // 126 = 인증 취소/실패, 127 = 권한 부족
     check(out, &[126, 127])
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    #[test]
+    fn staged_exe_is_copied_and_removed() {
+        let staged = super::StagedExe::new().unwrap();
+        let dir = staged.dir.clone();
+        let current = std::env::current_exe().unwrap();
+        assert_eq!(
+            std::fs::read(&staged.exe).unwrap(),
+            std::fs::read(current).unwrap()
+        );
+        drop(staged);
+        assert!(!dir.exists());
+    }
 }
 
 #[cfg(all(test, windows))]

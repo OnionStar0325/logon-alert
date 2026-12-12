@@ -63,7 +63,22 @@ fn install_binary(target: &Path) -> Result<()> {
     }
     // 실행 중인 바이너리를 직접 덮어쓰지 않도록 임시 파일에 복사 후 교체한다.
     let staging = PathBuf::from(format!("{}.new", target.display()));
-    std::fs::copy(&current, &staging)?;
+    if let Err(e) = std::fs::copy(&current, &staging) {
+        let _ = std::fs::remove_file(&staging);
+        // macOS: root 라도 TCC 가 다운로드·문서·데스크톱 폴더 읽기를 막으면 EPERM(1) 이 난다.
+        if cfg!(target_os = "macos") && e.raw_os_error() == Some(1) {
+            bail!(
+                "실행 파일을 읽을 수 없습니다: {} ({e}). macOS 는 관리자 권한으로도 다운로드·문서·데스크톱 폴더 접근을 막습니다. \
+                 실행 파일을 다른 폴더(예: ~/Applications)로 옮긴 뒤 다시 설치하세요",
+                current.display()
+            );
+        }
+        bail!(
+            "실행 파일 복사 실패: {} → {} ({e})",
+            current.display(),
+            staging.display()
+        );
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
